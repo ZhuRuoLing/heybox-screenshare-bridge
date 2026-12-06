@@ -59,6 +59,42 @@ function createBridge(native) {
     }
   }
 
+  function cancel(request) {
+    if (!request || request.cancelled) return;
+    request.cancelled = true;
+    request.native.cancel();
+  }
+
+  async function finishPrepare(source, id, request) {
+    try {
+      const result = await request.native.promise;
+      if (result === null) return null;
+      const { width, height, token } = result;
+      if (token == null) throw new Error('Wayland bridge returned no session token');
+      if (request.cancelled) {
+        await releaseQuietly({ token });
+        return null;
+      }
+      if (![width, height].every((size) => Number.isInteger(size) && size > 0 && size <= 0x7fffffff)
+          || id !== hwnd(native.getTargetHwnd())) {
+        await native.release(token);
+        throw new Error('Wayland bridge returned invalid window geometry or a stale HWND');
+      }
+      if (source.source_info) {
+        source.source_info = {
+          ...source.source_info,
+          region_rect: { ...source.source_info.region_rect, width, height },
+        };
+      } else {
+        Object.assign(source, { width, height });
+      }
+      active = { source, token };
+      return source;
+    } finally {
+      pending = undefined;
+    }
+  }
+
   return Object.freeze({
     includeWindowSource(windows, rtcType) {
       if (rtcType !== 'trtc_electron' && rtcType !== 'volc_electron') return windows;
@@ -88,40 +124,18 @@ function createBridge(native) {
     isPrepared,
     canStart: (source) => !leaving && isPrepared(source) && !active.stopping,
     hasSession: () => pending !== undefined || active !== undefined,
-    async prepare(source) {
+    async prepare(source, owner) {
       if (leaving) return null;
       if (pending || active) throw new Error('Wayland bridge session already in progress');
       if (!matches(source, 'window')) return null;
-      const request = { cancelled: false };
+      const id = hwnd(source.sourceId);
+      const request = { owner, cancelled: false, native: native.prepare(id) };
       pending = request;
-      try {
-        const id = hwnd(source.sourceId);
-        const result = await native.prepare(id);
-        if (result === null) return null;
-        const { width, height, token } = result;
-        if (token == null) throw new Error('Wayland bridge returned no session token');
-        if (request.cancelled) {
-          await releaseQuietly({ token });
-          return null;
-        }
-        if (![width, height].every((size) => Number.isInteger(size) && size > 0 && size <= 0x7fffffff)
-            || id !== hwnd(native.getTargetHwnd())) {
-          await native.release(token);
-          throw new Error('Wayland bridge returned invalid window geometry or a stale HWND');
-        }
-        if (source.source_info) {
-          source.source_info = {
-            ...source.source_info,
-            region_rect: { ...source.source_info.region_rect, width, height },
-          };
-        } else {
-          Object.assign(source, { width, height });
-        }
-        active = { source, token };
-        return source;
-      } finally {
-        pending = undefined;
-      }
+      request.done = finishPrepare(source, id, request);
+      return request.done;
+    },
+    cancelPrepare(owner) {
+      if (pending?.owner === owner) cancel(pending);
     },
     finishStop(source, stop) {
       const session = sessionFor(source);
@@ -129,9 +143,21 @@ function createBridge(native) {
     },
     async finishLeave(leave, stop) {
       leaving = true;
-      if (pending) pending.cancelled = true;
+      const request = pending;
       const session = active;
       try {
+        if (request) {
+          try {
+            cancel(request);
+          } catch (error) {
+            console.error('[Wayland bridge] cancel during leave failed', error);
+          }
+          try {
+            await request.done;
+          } catch (error) {
+            console.error('[Wayland bridge] pending prepare during leave failed', error);
+          }
+        }
         try {
           if (session?.stopping) await session.stopping;
           else if (stop && session && !session.releasing) await stopSession(session, stop);

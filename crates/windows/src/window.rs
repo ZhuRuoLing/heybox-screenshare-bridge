@@ -1,10 +1,11 @@
 use std::arch::global_asm;
 use std::ptr::null_mut;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU32;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use bridge_common::{CaptureStatus, FrameLayout, diagnostics_enabled};
+use bridge_common::{CaptureStatus, FrameLayout, diagnostics_enabled, prepare_cancelled};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -40,7 +41,7 @@ pub extern "system" fn bridge_run_window() -> i32 {
     let Ok(_session) = WINDOW_SESSION.try_lock() else {
         return CaptureStatus::AlreadyRunning as i32;
     };
-    let status = wait_for_layout().and_then(run_window);
+    let status = wait_for_layout(None).and_then(run_window);
     let cleanup = bridge_stop_capture();
     match status {
         Err(status) if status != CaptureStatus::Stopped as i32 => status,
@@ -49,9 +50,12 @@ pub extern "system" fn bridge_run_window() -> i32 {
     }
 }
 
-fn wait_for_layout() -> Result<FrameLayout, i32> {
+fn wait_for_layout(prepare_state: Option<&AtomicU32>) -> Result<FrameLayout, i32> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        if prepare_cancelled(prepare_state) {
+            return Err(CaptureStatus::Cancelled as i32);
+        }
         let mut layout = FrameLayout::default();
         let status = unsafe { bridge_poll_frame_with_layout(null_mut(), 0, &mut layout) };
         if status == CaptureStatus::BufferTooSmall as i32 {

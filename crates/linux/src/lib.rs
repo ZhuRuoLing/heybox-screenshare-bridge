@@ -9,6 +9,7 @@ mod unixlib;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::slice::from_raw_parts_mut;
 use std::sync::{Mutex, TryLockError};
+use std::sync::atomic::AtomicU32;
 
 use anyhow::{Context, Result, ensure};
 use bridge_common::{CaptureStatus, FRAME_BYTES, FrameLayout};
@@ -26,7 +27,11 @@ pub extern "C" fn start_capture() -> CaptureStatus {
 /// Call from a control thread: this call waits for the user's selection.
 #[unsafe(no_mangle)]
 pub extern "C" fn start_portal_capture() -> CaptureStatus {
-    start_with(GstCapturer::start_portal)
+    start_portal(None)
+}
+
+fn start_portal(prepare_state: Option<&AtomicU32>) -> CaptureStatus {
+    start_with(|| GstCapturer::start_portal(prepare_state))
 }
 
 /// Starts capture from an already authorized ScreenCast Portal remote and stream node.

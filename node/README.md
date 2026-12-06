@@ -24,14 +24,18 @@ cargo build -p bridge-linux --locked
 部署时，将 `target/node-addon/heybox_screenshare_bridge.node`、匹配的 `bridge_windows.dll` 和 `libbridge_linux.so` 放进补丁前端的 `APP_DIR/addon/`。Windows x64 主 frame 的 preload 显式加载 `.node`；模块按自身目录的绝对路径载入桥接 DLL，不通过当前工作目录搜索，也不会自动修改 SDK。两条线路仍需用 `scripts/patch_bridge.py` 重定向导入；不要部署第二份同名 DLL。模块不存在或初始化失败时不干预普通选源，加载失败会记录错误。发布构建和诊断开关见 [安装与配置](../INSTALLATION.MD)。
 
 - `getTargetHwnd()`：返回空闲或已注册的转接 HWND（十进制字符串），未就绪时返回 `null`。加载模块时创建真实的无边框顶层窗口，从不显示。
-- `prepare(hwnd)`：接受十进制字符串，在工作线程等待 Portal 授权和首帧。取消时返回 `null`；成功则调整同一个 HWND 并返回 `{ width, height, token }`，其中 `token` 是 BigInt。出错时清理未交付给前端的会话。
+- `prepare(hwnd)`：接受十进制字符串，返回 `{ promise, cancel }`。工作线程等待 Portal 授权和首帧，成功时
+  `promise` 给出 `{ width, height, token }`，其中 `token` 是 BigInt。可在任务开始前调用 `cancel()`。
+  取消生效时，`promise` 等到清理完成才给出 `null`。如果工作线程已提交成功结果，调用方仍须释放收到的 token。
 - `release(token)`：异步释放对应会话。停止后即使该会话已经被 Portal 撤销，也应可安全调用；旧 token 不得影响新会话。
 
 选源列表为这个真实 HWND 添加「共享 Wayland 窗口…」卡片，不依赖 SDK 枚举，不请求 Windows 窗口预览。点选后先等待 Portal，再沿原路径登记和启动共享。转接会话只走 TRTC 或 ByteRTC，不走 Chromium P2P 本地抓屏，且不共享窗口音频、不支持在共享中切换进出转接源。取消、弹窗关闭或 RTC 启动失败时不应留存桥接会话。
 
 共享中退出语音时，TRTC 先停止共享子流，ByteRTC 沿用 SDK 的退出清理；随后释放桥接会话，即使 RTC 退出报错也会尝试释放。
-退出语音不会等待仍打开的 Portal 选择器；迟到的授权会被释放，不会启动共享。此退出路径已用真实前端产物和模拟模块回归，尚待黑盒实测。
+关闭选源弹窗会取消其待处理的 Portal 授权。退出语音会取消并等待待处理的原生请求，迟到的会话也会先释放，再继续 RTC 退出和刷新。
 
 窗口尺寸变动时，转接线程调整同一个 HWND，客户区与窗口外框都按帧尺寸更新。ByteRTC 请求整个桥接窗口，TRTC 不绘制高亮边框。只有经桥接 DLL 转发的 SDK `IsWindowVisible` 对已注册目标返回真；系统查询仍返回假，其他 HWND 仍用系统行为。
 
-独立验证可将 `addon/smoke.cjs` 与三份构建产物放在同一个临时目录，用隔离 Wine 前缀的 Windows x64 Node 执行。默认不弹 Portal；加 `--cancel` 测取消，加 `--portal` 测选窗、保持原 HWND、释放和重建。
+独立验证可将 `addon/smoke.cjs` 与三份构建产物放在同一个临时目录，用隔离 Wine 前缀的 Windows x64 Node 执行。
+默认测试入队时立即取消。加 `--cancel-pending` 测等待 Portal 时的原生取消，保持授权弹窗打开即可。
+加 `--cancel` 测 Portal 界面取消，加 `--portal` 测选窗、保持原 HWND、释放和重建。

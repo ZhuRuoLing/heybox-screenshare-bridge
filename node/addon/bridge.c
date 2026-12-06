@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <node_api.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -18,6 +19,8 @@
     X(napi_get_value_bigint_uint64) \
     X(napi_create_bigint_uint64) \
     X(napi_create_object) \
+    X(napi_create_function) \
+    X(napi_add_finalizer) \
     X(napi_create_uint32) \
     X(napi_set_named_property) \
     X(napi_create_error) \
@@ -26,12 +29,14 @@
     X(napi_reject_deferred) \
     X(napi_create_async_work) \
     X(napi_queue_async_work) \
+    X(napi_cancel_async_work) \
     X(napi_delete_async_work)
 
 #define DECLARE_API(name) static __typeof__(name) *api_##name;
 NODE_APIS(DECLARE_API)
 
 enum { CAPTURE_OK = 0, CAPTURE_ALREADY_RUNNING = 3, CAPTURE_CANCELLED = 5 };
+enum { PREPARE_PENDING, PREPARE_CANCELLED, PREPARE_FINISHED };
 
 typedef struct {
     uint32_t width;
@@ -44,7 +49,7 @@ typedef struct {
     int32_t (WINAPI *close)(void);
     int32_t (WINAPI *init)(void);
     uintptr_t (WINAPI *hwnd)(void);
-    int32_t (WINAPI *prepare)(uintptr_t, prepared_window *);
+    int32_t (WINAPI *prepare)(uintptr_t, prepared_window *, const _Atomic(uint32_t) *);
     int32_t (WINAPI *release)(uint64_t);
 } bridge_api;
 
@@ -94,7 +99,7 @@ static BOOL CALLBACK load_bridge(PINIT_ONCE once, PVOID argument, PVOID *context
     BIND_BRIDGE(close, "bridge_close")
     BIND_BRIDGE(init, "bridge_picker_init")
     BIND_BRIDGE(hwnd, "bridge_picker_hwnd")
-    BIND_BRIDGE(prepare, "bridge_picker_prepare")
+    BIND_BRIDGE(prepare, "bridge_picker_prepare_cancellable")
     BIND_BRIDGE(release, "bridge_picker_release")
 #undef BIND_BRIDGE
 
@@ -145,12 +150,45 @@ typedef struct {
     uint64_t release_token;
     prepared_window prepared;
     int32_t status;
+    _Atomic(uint32_t) prepare_state;
+    _Atomic(unsigned) refs;
 } request;
+
+static void drop_request(request *job) {
+    if (atomic_fetch_sub(&job->refs, 1) == 1) free(job);
+}
+
+static void finalize_cancel(napi_env env, void *data, void *hint) {
+    drop_request(data);
+}
+
+static napi_value cancel_prepare(napi_env env, napi_callback_info info) {
+    void *data;
+    napi_value undefined;
+    if (api_napi_get_cb_info(env, info, NULL, NULL, NULL, &data) != napi_ok
+        || api_napi_get_undefined(env, &undefined) != napi_ok) {
+        return error(env, "Cannot cancel Wayland bridge request");
+    }
+    request *job = data;
+    uint32_t expected = PREPARE_PENDING;
+    if (atomic_compare_exchange_strong(&job->prepare_state, &expected, PREPARE_CANCELLED)) {
+        api_napi_cancel_async_work(env, job->work);
+    }
+    return undefined;
+}
 
 static void execute(napi_env env, void *data) {
     request *job = data;
     if (job->hwnd) {
-        job->status = bridge.prepare(job->hwnd, &job->prepared);
+        if (atomic_load(&job->prepare_state) == PREPARE_PENDING) {
+            job->status = bridge.prepare(job->hwnd, &job->prepared, &job->prepare_state);
+        }
+        uint32_t expected = PREPARE_PENDING;
+        if (!atomic_compare_exchange_strong(&job->prepare_state, &expected, PREPARE_FINISHED)) {
+            job->status = job->prepared.token ? bridge.release(job->prepared.token) : CAPTURE_OK;
+            job->prepared.token = 0;
+            if (job->status == CAPTURE_OK) job->status = CAPTURE_CANCELLED;
+        }
     } else {
         job->status = bridge.release(job->release_token);
     }
@@ -174,17 +212,16 @@ static napi_status prepare_result(napi_env env, prepared_window prepared, napi_v
 
 static void complete(napi_env env, napi_status completion, void *data) {
     request *job = data;
+    atomic_store(&job->prepare_state, PREPARE_FINISHED);
     napi_value result;
     napi_status status = napi_generic_failure;
-    if (completion == napi_ok) {
-        if (job->hwnd && job->status == CAPTURE_CANCELLED) {
-            status = api_napi_get_null(env, &result);
-        } else if (job->status == CAPTURE_OK) {
-            if (job->hwnd) {
-                status = prepare_result(env, job->prepared, &result);
-            } else {
-                status = api_napi_get_undefined(env, &result);
-            }
+    if (job->hwnd && (completion == napi_cancelled || (completion == napi_ok && job->status == CAPTURE_CANCELLED))) {
+        status = api_napi_get_null(env, &result);
+    } else if (completion == napi_ok && job->status == CAPTURE_OK) {
+        if (job->hwnd) {
+            status = prepare_result(env, job->prepared, &result);
+        } else {
+            status = api_napi_get_undefined(env, &result);
         }
     }
     if (status != napi_ok || api_napi_resolve_deferred(env, job->deferred, result) != napi_ok) {
@@ -199,7 +236,19 @@ static void complete(napi_env env, napi_status completion, void *data) {
         }
     }
     api_napi_delete_async_work(env, job->work);
-    free(job);
+    drop_request(job);
+}
+
+static napi_status prepare_handle(napi_env env, request *job, napi_value promise, napi_value *handle) {
+    napi_value cancel;
+    if (api_napi_create_object(env, handle) != napi_ok
+        || api_napi_create_function(env, "cancel", NAPI_AUTO_LENGTH, cancel_prepare, job, &cancel) != napi_ok
+        || api_napi_add_finalizer(env, cancel, job, finalize_cancel, NULL, NULL) != napi_ok) {
+        return napi_generic_failure;
+    }
+    atomic_fetch_add(&job->refs, 1);
+    if (api_napi_set_named_property(env, *handle, "promise", promise) != napi_ok) return napi_generic_failure;
+    return api_napi_set_named_property(env, *handle, "cancel", cancel);
 }
 
 static napi_value queue(napi_env env, uintptr_t hwnd, uint64_t token) {
@@ -207,17 +256,21 @@ static napi_value queue(napi_env env, uintptr_t hwnd, uint64_t token) {
     if (!job) return error(env, "Cannot allocate Wayland bridge request");
     job->hwnd = hwnd;
     job->release_token = token;
+    atomic_init(&job->prepare_state, PREPARE_PENDING);
+    atomic_init(&job->refs, 1);
     const char *name = hwnd ? "Wayland bridge prepare" : "Wayland bridge release";
     napi_value resource;
     napi_value promise;
+    napi_value handle;
     if (api_napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resource) == napi_ok
         && api_napi_create_promise(env, &job->deferred, &promise) == napi_ok
+        && (!hwnd || prepare_handle(env, job, promise, &handle) == napi_ok)
         && api_napi_create_async_work(env, NULL, resource, execute, complete, job, &job->work) == napi_ok
         && api_napi_queue_async_work(env, job->work) == napi_ok) {
-        return promise;
+        return hwnd ? handle : promise;
     }
     if (job->work) api_napi_delete_async_work(env, job->work);
-    free(job);
+    drop_request(job);
     return error(env, "Cannot queue Wayland bridge request");
 }
 

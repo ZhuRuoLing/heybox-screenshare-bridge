@@ -1,11 +1,12 @@
 use core::ptr::null_mut;
 use core::slice::from_raw_parts;
 use std::sync::{Mutex, TryLockError};
+use std::sync::atomic::AtomicU32;
 
 use bridge_common::{
     CAPTURE_STATE, CaptureCall, CaptureStatus, FRAME_BYTES, FrameCall, FrameLayout, POLL_FRAME,
-    POLL_FRAME_WITH_LAYOUT, PipeWireCall, START_CAPTURE, START_PIPEWIRE_CAPTURE,
-    START_PORTAL_CAPTURE, STOP_CAPTURE,
+    POLL_FRAME_WITH_LAYOUT, PipeWireCall, PortalCall, START_CANCELLABLE_PORTAL_CAPTURE,
+    START_CAPTURE, START_PIPEWIRE_CAPTURE, START_PORTAL_CAPTURE, STOP_CAPTURE,
 };
 use windows_sys::Win32::Foundation::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED};
 
@@ -55,6 +56,17 @@ pub extern "system" fn bridge_start_capture() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn bridge_start_portal_capture() -> i32 {
     capture_control(START_PORTAL_CAPTURE)
+}
+
+pub(crate) fn start_cancellable_portal_capture(prepare_state: &AtomicU32) -> i32 {
+    control_with(|library| {
+        let mut args = PortalCall {
+            prepare_state,
+            status: CaptureStatus::PipelineError as i32,
+        };
+        let status = unsafe { library.dispatch(START_CANCELLABLE_PORTAL_CAPTURE, &mut args) };
+        if status == 0 { args.status } else { status }
+    })
 }
 
 /// Polls for a new fixed-size color-bar frame without waiting for one.
@@ -153,13 +165,14 @@ pub extern "system" fn bridge_close() -> i32 {
 }
 
 fn capture_control(code: u32) -> i32 {
+    control_with(|library| unsafe { library.call(code, null_mut(), 0) })
+}
+
+fn control_with(control: impl FnOnce(&Unixlib) -> i32) -> i32 {
     let Ok(slot) = UNIXLIB.lock() else {
         return CaptureStatus::PipelineError as i32;
     };
-    match slot.as_ref() {
-        Some(library) => unsafe { library.call(code, null_mut(), 0) },
-        None => CaptureStatus::Stopped as i32,
-    }
+    slot.as_ref().map_or(CaptureStatus::Stopped as i32, control)
 }
 
 fn poll_with(poll: impl FnOnce(&Unixlib) -> i32) -> i32 {

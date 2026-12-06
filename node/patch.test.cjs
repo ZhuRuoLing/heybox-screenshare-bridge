@@ -9,16 +9,17 @@ const { runInNewContext } = require('node:vm');
 const { createBridge } = require('./renderer-bridge.cjs');
 const { stage, PICKER, RTC, TRTC, VOLC } = require('./patch.cjs');
 
-function fixture(result = { token: 'session', width: 1680, height: 1050 }) {
+function fixture(result = { token: 'session', width: 1680, height: 1050 }, releaseResult) {
   const calls = [];
   const native = {
     getTargetHwnd: () => '131160',
-    async prepare(id) {
+    prepare(id) {
       calls.push(['prepare', id]);
-      return result;
+      return { promise: Promise.resolve(result), cancel: () => calls.push(['cancel']) };
     },
     async release(token) {
       calls.push(['release', token]);
+      await releaseResult;
     },
   };
   return { bridge: createBridge(native), calls };
@@ -56,7 +57,7 @@ test('describes the live hidden HWND for each native RTC and sizes it after Port
   let target = '131160';
   const bridge = createBridge({
     getTargetHwnd: () => target,
-    prepare: async () => ({ token: 1n, width: 854, height: 1752 }),
+    prepare: () => ({ promise: Promise.resolve({ token: 1n, width: 854, height: 1752 }) }),
     release: async () => {},
   });
   const windows = [{ sourceId: 24, sourceName: 'ordinary window' }];
@@ -94,23 +95,47 @@ test('releases a native session that returns invalid geometry', async () => {
   assert.deepEqual(calls, [['prepare', '131160'], ['release', 1]]);
 });
 
-test('leaving voice does not wait for Portal and releases a late token instead of starting', async () => {
+test('leaving voice waits for native prepare and rollback of a late token', async () => {
   const { promise, resolve } = deferred();
-  const { bridge, calls } = fixture(promise);
+  const released = deferred();
+  const { bridge, calls } = fixture(promise, released.promise);
   const source = { sourceId: 131160 };
   const selection = bridge.prepare(source);
-  await bridge.finishLeave(async () => calls.push(['leave']));
+  const leaving = bridge.finishLeave(() => calls.push(['leave'])).then(() => calls.push(['reload']));
   assert.equal(bridge.hasSession(), true);
-  assert.deepEqual(calls, [['prepare', '131160'], ['leave']]);
+  assert.deepEqual(calls, [['prepare', '131160'], ['cancel']]);
 
   resolve({ token: 'late', width: 800, height: 600 });
+  await Promise.resolve();
+  assert.deepEqual(calls, [['prepare', '131160'], ['cancel'], ['release', 'late']]);
+  released.resolve();
   assert.equal(await selection, null);
+  await leaving;
   assert.equal(bridge.isPrepared(source), false);
   assert.equal(bridge.hasSession(), false);
-  assert.deepEqual(calls, [['prepare', '131160'], ['leave'], ['release', 'late']]);
+  assert.deepEqual(calls, [['prepare', '131160'], ['cancel'], ['release', 'late'], ['leave'], ['reload']]);
 
   assert.equal(await bridge.prepare(source), source);
   await bridge.release(source);
+});
+
+test('dismissal cancels only the owning picker request and allows a retry after native completion', async () => {
+  const { promise, resolve } = deferred();
+  const { bridge, calls } = fixture(promise);
+  const source = { sourceId: 131160 };
+  const picker = {};
+  const selection = bridge.prepare(source, picker);
+  bridge.cancelPrepare({});
+  assert.deepEqual(calls, [['prepare', '131160']]);
+  bridge.cancelPrepare(picker);
+  bridge.cancelPrepare(picker);
+  assert.deepEqual(calls, [['prepare', '131160'], ['cancel']]);
+  resolve(null);
+  assert.equal(await selection, null);
+  const retry = bridge.prepare(source, {});
+  bridge.cancelPrepare(picker);
+  assert.equal(await retry, null);
+  assert.deepEqual(calls, [['prepare', '131160'], ['cancel'], ['prepare', '131160']]);
 });
 
 test('concurrent explicit stop and voice leave stop the SDK and release the token once', async () => {
@@ -179,9 +204,13 @@ test('staged selection handler waits for Portal, keeps normal selection, and rol
   assert.throws(() => stage(process.env.HEYBOX_APP_DIR, output), /EEXIST/);
   const text = readFileSync(join(output, PICKER), 'utf8');
   const method = text.slice(text.indexOf('async handleSelect(e,t)'), text.indexOf(',isDuplicateScreenShareSelect('));
+  const modelStart = text.indexOf('model:{value:e.show');
+  const model = text.slice(modelStart, text.indexOf(',expression:"show"', modelStart));
+  const destroy = text.slice(text.indexOf('beforeDestroy(){'), text.indexOf(',methods:{toUpperCaseWithLetter'));
 
-  async function select({ sourceId, result, succeeds = true, dismiss = false, leave = false }) {
-    const { bridge, calls } = fixture(result);
+  async function select({ sourceId, result, succeeds = true, dismiss = false, destroying = false, leave = false }) {
+    const nativeResult = deferred();
+    const { bridge, calls } = fixture(dismiss || destroying ? nativeResult.promise : result);
     const handler = runInNewContext(`({${method}}).handleSelect`, {
       window: { heyboxWaylandBridge: bridge },
       clientLog() {},
@@ -204,7 +233,16 @@ test('staged selection handler waits for Portal, keeps normal selection, and rol
       unlockScreenShareStartIfDialogVisible: () => events.push('unlock'),
     };
     const selection = handler.call(picker, { sourceId }, 'window');
-    if (dismiss) picker.sourceListRequestId += 1;
+    if (dismiss) {
+      runInNewContext(`({${model}}}).model.callback(false)`, { e: picker, window: { heyboxWaylandBridge: bridge } });
+    }
+    if (destroying) {
+      runInNewContext(`({${destroy}}).beforeDestroy.call(picker)`, { picker, window: { heyboxWaylandBridge: bridge } });
+    }
+    if (dismiss || destroying) {
+      assert.deepEqual(calls, [['prepare', '131160'], ['cancel']]);
+      nativeResult.resolve(null);
+    }
     if (leave) await bridge.finishLeave(() => {});
     await selection;
     return { events, calls };
@@ -221,10 +259,13 @@ test('staged selection handler waits for Portal, keeps normal selection, and rol
     events: [true, 'unlock'], calls: [['prepare', '131160'], ['release', 'session']],
   });
   assert.deepEqual(await select({ sourceId: 131160, dismiss: true }), {
-    events: ['unlock'], calls: [['prepare', '131160'], ['release', 'session']],
+    events: ['unlock'], calls: [['prepare', '131160'], ['cancel']],
+  });
+  assert.deepEqual(await select({ sourceId: 131160, destroying: true }), {
+    events: ['unlock'], calls: [['prepare', '131160'], ['cancel']],
   });
   assert.deepEqual(await select({ sourceId: 131160, leave: true }), {
-    events: ['unlock'], calls: [['prepare', '131160'], ['release', 'session']],
+    events: ['unlock'], calls: [['prepare', '131160'], ['cancel'], ['release', 'session']],
   });
   assert.equal(existsSync(join(output, 'source/preload/heybox-wayland-bridge.cjs')), true);
 

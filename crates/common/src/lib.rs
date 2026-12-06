@@ -1,6 +1,7 @@
 use std::env::var_os;
 use std::ffi::OsStr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub fn diagnostics_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -41,7 +42,19 @@ pub const POLL_FRAME_WITH_LAYOUT: u32 = 3;
 pub const START_PIPEWIRE_CAPTURE: u32 = 4;
 pub const START_PORTAL_CAPTURE: u32 = 5;
 pub const CAPTURE_STATE: u32 = 6;
-pub const UNIX_CALL_COUNT: usize = 7;
+pub const START_CANCELLABLE_PORTAL_CAPTURE: u32 = 7;
+pub const UNIX_CALL_COUNT: usize = 8;
+const PREPARE_CANCELLED: u32 = 1;
+
+pub fn prepare_cancelled(state: Option<&AtomicU32>) -> bool {
+    state.is_some_and(|state| state.load(Ordering::Acquire) == PREPARE_CANCELLED)
+}
+
+#[repr(C)]
+pub struct PortalCall {
+    pub prepare_state: *const AtomicU32,
+    pub status: i32,
+}
 
 #[repr(C)]
 pub struct CaptureCall {

@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -50,13 +51,13 @@ impl GstCapturer {
         Self::start_pipeline(source, caps, None, None)
     }
 
-    pub(super) fn start_portal() -> Result<Self> {
+    pub(super) fn start_portal(prepare_state: Option<&AtomicU32>) -> Result<Self> {
         gst::init().context("initialize GStreamer")?;
         ensure!(
             ElementFactory::find("pipewiresrc").is_some(),
             "GStreamer pipewiresrc plugin is unavailable"
         );
-        let (session, stream) = PortalSession::open()?;
+        let (session, stream) = PortalSession::open(prepare_state)?;
         let mut capture = Self::start_pipewire(stream)?;
         capture.portal = Some(session);
         Ok(capture)
@@ -199,6 +200,7 @@ impl GstCapturer {
             return Ok(CaptureStatus::NoFrame);
         };
         match copy_sample(&sample, destination, layout) {
+            Ok(CaptureStatus::NoFrame) => Ok(CaptureStatus::NoFrame),
             Ok(CaptureStatus::BufferTooSmall) => {
                 self.pending = Some(sample);
                 Ok(CaptureStatus::BufferTooSmall)
@@ -265,6 +267,10 @@ fn copy_sample(
     destination: &mut [u8],
     layout: &mut FrameLayout,
 ) -> Result<CaptureStatus> {
+    let buffer = sample.buffer().context("sample has no buffer")?;
+    if buffer.size() == 0 {
+        return Ok(CaptureStatus::NoFrame);
+    }
     let caps = sample.caps().context("sample has no caps")?;
     let info = VideoInfo::from_caps(caps).context("read video info from sample caps")?;
     ensure!(
@@ -272,7 +278,6 @@ fn copy_sample(
         "expected BGRx or BGRA, got {:?}",
         info.format()
     );
-    let buffer = sample.buffer().context("sample has no buffer")?;
     let (offset, stride) = if let Some(meta) = buffer.meta::<VideoMeta>() {
         ensure!(
             meta.format() == info.format()
@@ -389,6 +394,46 @@ mod tests {
     use gstreamer_video::VideoFrameFlags;
 
     use super::*;
+
+    #[test]
+    fn empty_samples_keep_capture_alive_and_allow_the_next_frame() -> Result<()> {
+        gst::init()?;
+        let pipeline = Pipeline::new();
+        let bus = pipeline.bus().context("test pipeline has no bus")?;
+        let caps = VideoInfo::builder(VideoFormat::Bgra, 4, 3).build()?.to_caps()?;
+        let empty_buffer = Buffer::new();
+        let empty = Sample::builder().caps(&caps).buffer(&empty_buffer).build();
+        let mut capture = GstCapturer {
+            pipeline,
+            sink: AppSink::builder().build(),
+            bus,
+            terminal: None,
+            remote: None,
+            pending: None,
+            portal: None,
+            truncated_since: Some(Instant::now() - Duration::from_secs(4)),
+            diagnostics: None,
+        };
+        let previous = FrameLayout { width: 3, height: 4, stride: 12, bytes: 48 };
+        let mut layout = previous;
+        let mut output = [0xa5; 48];
+
+        for _ in 0..2 {
+            capture.pending = Some(empty.clone());
+            assert_eq!(capture.poll(&mut output, &mut layout)?, CaptureStatus::NoFrame);
+            assert_eq!(capture.state()?, CaptureStatus::Ok);
+            assert_eq!(layout, previous);
+            assert_eq!(output, [0xa5; 48]);
+        }
+
+        let buffer = Buffer::from_slice([0x42; 48]);
+        capture.pending = Some(Sample::builder().caps(&caps).buffer(&buffer).build());
+        assert_eq!(capture.poll(&mut output, &mut layout)?, CaptureStatus::Ok);
+        assert_eq!(layout, FrameLayout { width: 4, height: 3, stride: 16, bytes: 48 });
+        assert_eq!(output, [0x42; 48]);
+        assert!(capture.truncated_since.is_none());
+        Ok(())
+    }
 
     #[test]
     fn identifies_truncated_samples_without_overwriting_the_last_frame() -> Result<()> {

@@ -1,13 +1,14 @@
 use core::ffi::c_void;
 
 use bridge_common::{
-    CAPTURE_STATE, CaptureCall, FrameCall, POLL_FRAME, POLL_FRAME_WITH_LAYOUT, PipeWireCall, START_CAPTURE,
-    START_PIPEWIRE_CAPTURE, START_PORTAL_CAPTURE, STOP_CAPTURE, UNIX_CALL_COUNT,
+    CAPTURE_STATE, CaptureCall, FrameCall, POLL_FRAME, POLL_FRAME_WITH_LAYOUT, PipeWireCall,
+    PortalCall, START_CANCELLABLE_PORTAL_CAPTURE, START_CAPTURE, START_PIPEWIRE_CAPTURE,
+    START_PORTAL_CAPTURE, STOP_CAPTURE, UNIX_CALL_COUNT,
 };
 
 use crate::{
     capture_state, poll_frame, poll_frame_with_layout, start_capture, start_pipewire_capture,
-    start_portal_capture, stop_capture,
+    start_portal, start_portal_capture, stop_capture,
 };
 
 type UnixEntry = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -22,6 +23,7 @@ static __wine_unix_call_funcs: [UnixEntry; UNIX_CALL_COUNT] = {
     entries[START_PIPEWIRE_CAPTURE as usize] = start_pipewire_entry;
     entries[START_PORTAL_CAPTURE as usize] = start_portal_entry;
     entries[CAPTURE_STATE as usize] = capture_state_entry;
+    entries[START_CANCELLABLE_PORTAL_CAPTURE as usize] = start_cancellable_portal_entry;
     entries
 };
 
@@ -76,6 +78,17 @@ unsafe extern "C" fn start_portal_entry(args: *mut c_void) -> i32 {
         return STATUS_INVALID_PARAMETER;
     };
     call.status = start_portal_capture() as i32;
+    0
+}
+
+unsafe extern "C" fn start_cancellable_portal_entry(args: *mut c_void) -> i32 {
+    let Some(call) = (unsafe { args.cast::<PortalCall>().as_mut() }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(prepare_state) = (unsafe { call.prepare_state.as_ref() }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    call.status = start_portal(Some(prepare_state)) as i32;
     0
 }
 

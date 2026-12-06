@@ -1,11 +1,11 @@
 use std::arch::global_asm;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread::Builder;
 
-use bridge_common::{CaptureStatus, FrameLayout};
+use bridge_common::{CaptureStatus, FrameLayout, prepare_cancelled};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW, SWP_NOACTIVATE,
@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::w;
 
 use super::{RESIZE_REQUEST, TITLE, create_window, register_class, resize_window, wait_for_layout, window_dimensions};
-use crate::capture::{bridge_start_portal_capture, bridge_stop_capture, capture_state};
+use crate::capture::{bridge_start_portal_capture, bridge_stop_capture, capture_state, start_cancellable_portal_capture};
 use crate::print_window::bridge_set_target;
 
 const CLASS: *const u16 = w!("HeyboxScreensharePicker");
@@ -49,6 +49,7 @@ pub struct Prepared {
 global_asm!(
     ".section .drectve, \"yn\"",
     ".ascii \" -export:bridge_picker_init -export:bridge_picker_hwnd -export:bridge_picker_prepare -export:bridge_picker_release\"",
+    ".ascii \" -export:bridge_picker_prepare_cancellable\"",
     ".text",
 );
 
@@ -86,6 +87,22 @@ pub extern "system" fn bridge_picker_hwnd() -> usize {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn bridge_picker_prepare(hwnd: usize, output: *mut Prepared) -> i32 {
+    prepare(hwnd, output, None)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn bridge_picker_prepare_cancellable(
+    hwnd: usize,
+    output: *mut Prepared,
+    prepare_state: *const AtomicU32,
+) -> i32 {
+    let Some(prepare_state) = (unsafe { prepare_state.as_ref() }) else {
+        return CaptureStatus::InvalidBuffer as i32;
+    };
+    prepare(hwnd, output, Some(prepare_state))
+}
+
+fn prepare(hwnd: usize, output: *mut Prepared, prepare_state: Option<&AtomicU32>) -> i32 {
     if output.is_null() || hwnd == 0 {
         return CaptureStatus::InvalidBuffer as i32;
     }
@@ -95,14 +112,17 @@ pub unsafe extern "system" fn bridge_picker_prepare(hwnd: usize, output: *mut Pr
     let Some(commands) = COMMANDS.get() else {
         return FAILURE;
     };
-    if bridge_picker_hwnd() != hwnd {
+    if bridge_picker_hwnd() != hwnd || prepare_cancelled(prepare_state) {
         return CaptureStatus::Cancelled as i32;
     }
-    let status = bridge_start_portal_capture();
+    let status = match prepare_state {
+        Some(state) => start_cancellable_portal_capture(state),
+        None => bridge_start_portal_capture(),
+    };
     if status != CaptureStatus::Ok as i32 {
         return status;
     }
-    let result = wait_for_layout().and_then(|layout| {
+    let result = wait_for_layout(prepare_state).and_then(|layout| {
         let (reply, response) = channel();
         commands
             .send(Command::Activate {

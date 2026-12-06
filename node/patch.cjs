@@ -29,6 +29,10 @@ function replaceOnce(text, anchor, replacement) {
 }
 
 function patchPicker(text) {
+  text = replaceOnce(text, 'value:e.show,callback:function(t){e.show=t},expression:"show"',
+    'value:e.show,callback:function(t){if(!t)window.heyboxWaylandBridge?.cancelPrepare(e);e.show=t},expression:"show"');
+  text = replaceOnce(text, 'beforeDestroy(){this.sourceListRequestId+=1}',
+    'beforeDestroy(){window.heyboxWaylandBridge?.cancelPrepare(this);this.sourceListRequestId+=1}');
   text = replaceOnce(text, 'const[i=[],s=[]]=t||[];',
     'const[i=[],windows=[]]=t||[],s=window.heyboxWaylandBridge?.includeWindowSource(windows,this.$rtc.RtcType)??windows;');
   text = replaceOnce(text, 'try{const t=await this.$rtc.getScreenCaptureSourcePreview(a,{withIcon:r});', [
@@ -47,9 +51,9 @@ function patchPicker(text) {
     'const transfer=bridge?.isBridgeSource(source,t);let started=false;try{',
     'if(this.isEdit&&(transfer||bridge?.hasSession())){',
     'this.$toast.error("请先停止共享，再重新选择 Wayland 窗口");return}',
-    'if(transfer){try{if(!await bridge.prepare(source))return}',
+    'if(transfer){try{if(!await bridge.prepare(source,this))return}',
     'catch(error){clientLog("[Wayland bridge] prepare failed",String(error));',
-    'this.$toast.error("无法启动 Wayland 窗口共享");return}',
+    'if(this.show&&request===this.sourceListRequestId)this.$toast.error("无法启动 Wayland 窗口共享");return}',
     'if(!bridge.canStart(source)||!this.show||request!==this.sourceListRequestId)return;s.share_window_audio_mute=true}',
     'const a=this.startScreenShareCapture(s);',
   ].join(''));

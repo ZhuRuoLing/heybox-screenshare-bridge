@@ -1,7 +1,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use ashpd::Error as PortalError;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, ResponseError, Session};
 use ashpd::zbus::Connection;
+use bridge_common::prepare_cancelled;
 use futures_util::StreamExt;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::select;
@@ -29,7 +30,10 @@ pub(super) struct PortalSession {
 }
 
 impl PortalSession {
-    pub(super) fn open() -> Result<(Self, PortalStream)> {
+    pub(super) fn open(prepare_state: Option<&AtomicU32>) -> Result<(Self, PortalStream)> {
+        if prepare_cancelled(prepare_state) {
+            return Err(cancelled());
+        }
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -50,10 +54,16 @@ impl PortalSession {
             worker: Some(worker),
             closed,
         };
-        let stream = stream
-            .recv()
-            .context("Portal worker exited before reporting a result")??;
-        Ok((session, stream))
+        loop {
+            if prepare_cancelled(prepare_state) {
+                return Err(cancelled());
+            }
+            match stream.recv_timeout(Duration::from_millis(25)) {
+                Ok(stream) => return Ok((session, stream?)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(error) => return Err(error).context("Portal worker exited before reporting a result"),
+            }
+        }
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -79,12 +89,41 @@ pub(super) fn was_cancelled(error: &Error) -> bool {
     )
 }
 
-async fn run(ready: SyncSender<Result<PortalStream>>, stop: Receiver<()>, closed: &AtomicBool) {
-    let prepared = timeout(Duration::from_secs(10), async {
-        let connection = Connection::session()
-            .await
-            .context("connect to session D-Bus")?;
-        let portal = Screencast::with_connection(connection)
+fn cancelled() -> Error {
+    PortalError::Response(ResponseError::Cancelled).into()
+}
+
+async fn run(ready: SyncSender<Result<PortalStream>>, mut stop: Receiver<()>, closed: &AtomicBool) {
+    let connection = select! {
+        biased;
+        _ = &mut stop => return,
+        result = timeout(Duration::from_secs(10), Connection::session()) => result,
+    };
+    let connection = match connection
+        .context("timed out connecting to session D-Bus")
+        .and_then(|result| result.context("connect to session D-Bus"))
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let result = run_session(&connection, &ready, &mut stop, closed).await;
+    let _ = timeout(Duration::from_secs(2), connection.close()).await;
+    if let Err(error) = result {
+        let _ = ready.send(Err(error));
+    }
+}
+
+async fn run_session(
+    connection: &Connection,
+    ready: &SyncSender<Result<PortalStream>>,
+    stop: &mut Receiver<()>,
+    closed: &AtomicBool,
+) -> Result<()> {
+    let prepare = async {
+        let portal = Screencast::with_connection(connection.clone())
             .await
             .context("find ScreenCast Portal")?;
         let session = portal
@@ -92,40 +131,39 @@ async fn run(ready: SyncSender<Result<PortalStream>>, stop: Receiver<()>, closed
             .await
             .context("create ScreenCast session")?;
         Ok::<_, Error>((portal, session))
-    })
-    .await;
-    let (portal, session) = match prepared
-        .context("timed out creating ScreenCast session")
-        .and_then(|result| result)
-    {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
     };
-
-    if let Err(error) = authorize(&portal, &session, &ready, stop, closed).await {
-        let _ = ready.send(Err(error));
-    }
+    let (portal, session) = select! {
+        biased;
+        _ = &mut *stop => return Err(cancelled()),
+        result = timeout(Duration::from_secs(10), prepare) => {
+            result.context("timed out creating ScreenCast session")??
+        },
+    };
+    let result = authorize(&portal, &session, ready, stop, closed).await;
     let _ = timeout(Duration::from_secs(2), session.close()).await;
+    result
 }
 
 async fn authorize(
     portal: &Screencast,
     session: &Session<Screencast>,
     ready: &SyncSender<Result<PortalStream>>,
-    stop: Receiver<()>,
+    stop: &mut Receiver<()>,
     closed: &AtomicBool,
 ) -> Result<()> {
-    let signals = timeout(Duration::from_secs(5), session.receive_closed())
-        .await
-        .context("timed out subscribing to ScreenCast session closure")?
-        .context("subscribe to ScreenCast session closure")?;
+    let signals = select! {
+        biased;
+        _ = &mut *stop => return Err(cancelled()),
+        result = timeout(Duration::from_secs(5), session.receive_closed()) => {
+            result.context("timed out subscribing to ScreenCast session closure")?
+                .context("subscribe to ScreenCast session closure")?
+        },
+    };
     let mut signals = Box::pin(signals);
     let stream = select! {
         biased;
-        _ = signals.next() => return Err(PortalError::Response(ResponseError::Cancelled).into()),
+        _ = &mut *stop => return Err(cancelled()),
+        _ = signals.next() => return Err(cancelled()),
         result = timeout(Duration::from_secs(120), select_source(portal, session)) => {
             result.context("timed out waiting for Portal selection")??
         },
