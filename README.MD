@@ -21,6 +21,8 @@
 - 支持线路 1（TRTC / LiteAV）和线路 2（ByteRTC）。线路 3 的 Chromium 抓屏不走桥接。
 - 补丁只接受已知 SHA-256 的客户端文件。客户端升级后不要强行套用旧补丁。
 - 两条线路都已用隐藏窗口起播。部分采集源仍可能间歇不出新帧；显示分辨率和编码帧率由桌面与 SDK 决定。
+- [`winemfxhw`](winemfxhw/README.md) 已通过线路 2（ByteRTC）的 Intel H.264 硬编测试：
+  在 Meteor Lake Arc 上使用 QSV 共享，远端画面正常，未见软件编码回退。此功能仍是可选实验项，不包含在默认安装流程中。
 
 前端补丁、Node-API 接口及开发测试见 [node/README.md](node/README.md)。
 
