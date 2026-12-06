@@ -1,0 +1,10 @@
+{
+  "name": "heybox-screenshare-frontend-patch",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "addon:build": "sh addon/build.sh",
+    "patch": "node patch.cjs",
+    "test": "node --test"
+  }
+}

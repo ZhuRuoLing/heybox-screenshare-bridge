@@ -1,0 +1,6 @@
+/target/
+__pycache__/
+
+# only for agent to track progress
+DESIGN.MD
+HANDOVER.MD

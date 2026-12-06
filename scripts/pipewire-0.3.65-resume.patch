@@ -1,0 +1,14 @@
+--- a/src/gst/gstpipewiresrc.c
++++ b/src/gst/gstpipewiresrc.c
+@@ -1118,6 +1118,11 @@ gst_pipewire_src_create (GstPushSrc * psrc, GstBuffer ** buffer)
+     if (state == PW_STREAM_STATE_ERROR)
+       goto streaming_error;
+ 
++    if (state == PW_STREAM_STATE_PAUSED) {
++      pw_thread_loop_wait (pwsrc->core->loop);
++      continue;
++    }
++
+     if (state != PW_STREAM_STATE_STREAMING)
+       goto streaming_stopped;
+ 
